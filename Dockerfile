@@ -91,7 +91,11 @@ RUN git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git /op
     && wget -q https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth \
        -O /opt/Hunyuan3D-2.1/hy3dpaint/ckpt/RealESRGAN_x4plus.pth
 
-ENV PYTHONPATH="/opt/Hunyuan3D-2.1:/opt/Hunyuan3D-2.1/hy3dpaint:/opt/Hunyuan3D-2.1/hy3dshape:${PYTHONPATH}"
+ENV PYTHONPATH="/opt/Hunyuan3D-2.1:/opt/Hunyuan3D-2.1/hy3dpaint:/opt/Hunyuan3D-2.1/hy3dshape"
+
+# Missing runtime modules (pytorch-lightning for HunyuanPaint import) + baked fp16 DINOv2-giant (~2.15 GB, zero HF download on cold boot)
+RUN python3 -m pip install --no-deps pytorch-lightning lightning-utilities torchmetrics \
+    && python3 -c "import torch; from transformers import AutoImageProcessor, AutoModel; p = AutoImageProcessor.from_pretrained('facebook/dinov2-giant'); p.save_pretrained('/opt/models/dinov2-giant'); m = AutoModel.from_pretrained('facebook/dinov2-giant', torch_dtype=torch.float16); m.save_pretrained('/opt/models/dinov2-giant', safe_serialization=True); print('Baked fp16 dinov2-giant ok')"
 
 WORKDIR /opt/Hunyuan3D-2.1
 COPY handler.py /opt/Hunyuan3D-2.1/handler.py

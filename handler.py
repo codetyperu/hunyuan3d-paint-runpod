@@ -204,6 +204,53 @@ def _install_headless_obj_to_glb_patch() -> None:
     print("[hy3dpaint] Installed pure-trimesh PBR OBJ->GLB exporter (zero Blender bloat)", flush=True)
 
 
+def _install_fast_uv_patch() -> None:
+    """Reuse existing valid UVs on GLB/OBJ meshes (0s CPU); cap raw untextured STL faces at 50k before xatlas."""
+    import textureGenPipeline as tgp_mod
+    import utils.uvwrap_utils as uvw_mod
+    import xatlas
+
+    def _smart_mesh_uv_wrap(mesh: Any) -> Any:
+        if isinstance(mesh, trimesh.Scene):
+            mesh = mesh.dump(concatenate=True)
+
+        uv_existing = getattr(getattr(mesh, "visual", None), "uv", None)
+        if (
+            uv_existing is not None
+            and len(uv_existing) == len(mesh.vertices)
+            and len(mesh.vertices) > 0
+            and float(np.ptp(uv_existing)) > 1e-4
+        ):
+            print(f"[hy3dpaint] Reusing existing UV map ({len(mesh.vertices)} verts, {len(mesh.faces)} faces) in 0.00s", flush=True)
+            return mesh
+
+        if len(mesh.faces) > 60_000:
+            try:
+                import fast_simplification
+
+                t_s = time.time()
+                v_new, f_new = fast_simplification.simplify(
+                    np.asarray(mesh.vertices, dtype=np.float32),
+                    np.asarray(mesh.faces, dtype=np.int32),
+                    target_count=50_000,
+                )
+                mesh = trimesh.Trimesh(vertices=v_new, faces=f_new, process=True)
+                print(f"[hy3dpaint] Simplified untextured mesh to {len(mesh.faces)} faces for fast UV wrap in {time.time() - t_s:.2f}s", flush=True)
+            except Exception as exc:
+                print(f"[hy3dpaint] fast_simplification skipped: {exc}", flush=True)
+
+        t_uv = time.time()
+        vmapping, indices, uvs = xatlas.parametrize(mesh.vertices, mesh.faces)
+        mesh.vertices = mesh.vertices[vmapping]
+        mesh.faces = indices
+        mesh.visual = trimesh.visual.TextureVisuals(uv=uvs)
+        print(f"[hy3dpaint] xatlas UV unwrap ({len(mesh.faces)} faces) done in {time.time() - t_uv:.2f}s", flush=True)
+        return mesh
+
+    uvw_mod.mesh_uv_wrap = _smart_mesh_uv_wrap
+    tgp_mod.mesh_uv_wrap = _smart_mesh_uv_wrap
+
+
 def _install_cached_snapshot_patch(cached_dir: Optional[str]) -> None:
     if not cached_dir or not os.path.isdir(cached_dir):
         return
@@ -227,7 +274,10 @@ def get_paint_pipeline():
         cached_dir = _find_runpod_cached_snapshot(MODEL_ID)
         _install_cached_snapshot_patch(cached_dir)
         _install_headless_obj_to_glb_patch()
-        warm_stats = _warm_dir_to_ram([cached_dir] if cached_dir else [])
+        _install_fast_uv_patch()
+        baked_dino = "/opt/models/dinov2-giant"
+        warm_dirs = [d for d in (cached_dir, baked_dino if os.path.isdir(baked_dino) else None) if d]
+        warm_stats = _warm_dir_to_ram(warm_dirs)
 
         from textureGenPipeline import Hunyuan3DPaintConfig, Hunyuan3DPaintPipeline
 
@@ -238,9 +288,12 @@ def get_paint_pipeline():
         conf.multiview_cfg_path = "/opt/Hunyuan3D-2.1/hy3dpaint/cfgs/hunyuan-paint-pbr.yaml"
         conf.realesrgan_ckpt_path = "/opt/Hunyuan3D-2.1/hy3dpaint/ckpt/RealESRGAN_x4plus.pth"
         conf.multiview_pretrained_path = cached_dir if cached_dir else MODEL_ID
-        dino_cached = _find_runpod_cached_snapshot("facebook/dinov2-giant")
-        if dino_cached:
-            conf.dino_ckpt_path = dino_cached
+        if os.path.isdir(baked_dino):
+            conf.dino_ckpt_path = baked_dino
+        else:
+            dino_cached = _find_runpod_cached_snapshot("facebook/dinov2-giant")
+            if dino_cached:
+                conf.dino_ckpt_path = dino_cached
 
         _PAINT_PIPE = Hunyuan3DPaintPipeline(conf)
         _BOOT_METRICS = {
